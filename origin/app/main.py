@@ -94,6 +94,11 @@ class OriginState:
     in_flight: int = 0
     counters: dict[str, int] = field(default_factory=dict)
     gate_event: asyncio.Event | None = None
+    # 原子换版（/admin/switch）的显式拒绝故障注入与换版历史
+    switch_reject_armed: bool = False
+    switch_rejections: int = 0
+    switch_seq: int = 0
+    switch_history: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=50))
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -108,6 +113,10 @@ class OriginState:
             "total_template_requests": self.total_template_requests,
             "in_flight": self.in_flight,
             "request_log_size": len(self.requests),
+            "switch_reject_armed": self.switch_reject_armed,
+            "switch_rejections": self.switch_rejections,
+            "switch_seq": self.switch_seq,
+            "switch_history": list(self.switch_history)[-20:],
         }
 
 
@@ -151,6 +160,28 @@ class ConfigIn(BaseModel):
 
 class SlowIn(BaseModel):
     delay_ms: int = Field(ge=0, le=60000, description="模板请求固定延迟毫秒（0 关闭）")
+
+
+class SwitchVersionsIn(BaseModel):
+    """一笔换版携带的各变体版本号；任一字段缺省表示该变体版本保持不变。"""
+
+    public: int | None = Field(default=None, ge=1, le=9999)
+    zh: int | None = Field(default=None, ge=1, le=9999)
+    en: int | None = Field(default=None, ge=1, le=9999)
+
+
+class SwitchIn(BaseModel):
+    """原子换版请求：模式 / max-age / 三个模板版本在同一个同步临界区里一起生效。
+
+    网关 /api/admin/switch-mode 总会把“未填项沿用当前生效值”合并成完整配置后
+    再调用本接口；直接调用本接口时未提供的字段同样保持原值。
+    """
+
+    mode: Literal["public", "i18n"] | None = Field(
+        default=None, description="public=仅公版；i18n=按 Accept-Language 分中英文；缺省保持当前模式"
+    )
+    max_age: int | None = Field(default=None, ge=0, le=86400, description="模板响应 Cache-Control 的 max-age 秒数；缺省不变")
+    versions: SwitchVersionsIn | None = Field(default=None, description="要一起发布的变体版本；缺省字段保持原版本")
 
 
 # --------------------------------------------------------------------------- #
@@ -276,6 +307,9 @@ async def root() -> JSONResponse:
             "template": "/templates/inbound-label",
             "admin": [
                 "GET /admin/state",
+                "POST /admin/switch",
+                "POST /admin/switch/reject-arm",
+                "POST /admin/switch/reject-release",
                 "POST /admin/mode",
                 "POST /admin/publish",
                 "POST /admin/config",
@@ -304,6 +338,92 @@ async def admin_state() -> dict[str, Any]:
 async def set_mode(body: ModeIn) -> dict[str, Any]:
     state.mode = body.mode
     bump(f"mode:{body.mode}")
+    return state.snapshot()
+
+
+@app.post(
+    "/admin/switch",
+    tags=["换版"],
+    summary="★ 原子换版：模式 + max-age + 三变体版本在同一临界区一起生效（可被故障开关显式拒绝）",
+)
+async def atomic_switch(body: SwitchIn) -> JSONResponse:
+    """把一笔换版的全部配置作为**一个不可分割的状态变更**应用。
+
+    处理函数的校验与全部赋值之间没有 ``await``，asyncio 单线程下模板请求
+    不可能在“模式已切 / max-age 已改 / 版本未发”的中间态读到混合配置。
+    当 ``switch_reject_armed`` 为真时，源站显式返回 409 且**不改动任何状态**，
+    用于演练“源站拒绝换版后终端仍按最近一次成功配置取模板”。
+    """
+    state.switch_seq += 1
+    seq = state.switch_seq
+    requested = body.model_dump(exclude_none=True)
+
+    if state.switch_reject_armed:
+        state.switch_rejections += 1
+        bump("switch:rejected")
+        rec = {
+            "seq": seq,
+            "ts": round(time.time(), 3),
+            "result": "rejected",
+            "reason": "switch_reject_armed",
+            "requested": requested,
+            "applied": None,
+        }
+        state.switch_history.append(rec)
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "action": "switch",
+                "error": "switch_rejected",
+                "detail": "源站故障注入开关已武装：本次换版被源站明确拒绝，模式/版本/max-age 均未改动",
+                "seq": seq,
+                "reject_armed": True,
+                "state": state.snapshot(),
+            },
+        )
+
+    # ---- 原子应用（同步临界区，无 await）----------------------------------
+    if body.mode is not None:
+        state.mode = body.mode
+    if body.max_age is not None:
+        state.max_age = body.max_age
+    if body.versions is not None:
+        for variant in ("public", "zh", "en"):
+            version = getattr(body.versions, variant)
+            if version is not None:
+                state.versions[variant] = version
+
+    bump("switch:applied")
+    applied = {
+        "mode": state.mode,
+        "max_age": state.max_age,
+        "versions": dict(state.versions),
+    }
+    rec = {
+        "seq": seq,
+        "ts": round(time.time(), 3),
+        "result": "applied",
+        "requested": requested,
+        "applied": applied,
+    }
+    state.switch_history.append(rec)
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "action": "switch", "seq": seq, "requested": requested,
+                 "applied": applied, "state": state.snapshot()},
+    )
+
+
+@app.post("/admin/switch/reject-arm", tags=["换版"], summary="武装换版拒绝开关：后续 /admin/switch 一律 409 且不改状态")
+async def switch_reject_arm() -> dict[str, Any]:
+    state.switch_reject_armed = True
+    return state.snapshot()
+
+
+@app.post("/admin/switch/reject-release", tags=["换版"], summary="解除换版拒绝开关")
+async def switch_reject_release() -> dict[str, Any]:
+    state.switch_reject_armed = False
     return state.snapshot()
 
 
@@ -369,7 +489,7 @@ async def requests_clear() -> dict[str, Any]:
     return {"ok": True}
 
 
-@app.post("/admin/reset", tags=["源站运维"], summary="重置源站到初始状态（公版 v1、max-age、闸门开、无延迟）")
+@app.post("/admin/reset", tags=["源站运维"], summary="重置源站到初始状态（公版 v1、max-age、闸门开、无延迟、解除换版拒绝）")
 async def reset() -> dict[str, Any]:
     state.mode = "public"
     state.max_age = INITIAL_MAX_AGE
@@ -382,6 +502,10 @@ async def reset() -> dict[str, Any]:
     state.total_template_requests = 0
     state.in_flight = 0
     state.counters.clear()
+    state.switch_reject_armed = False
+    state.switch_rejections = 0
+    state.switch_seq = 0
+    state.switch_history.clear()
     if state.gate_event is not None:
         state.gate_event.set()
     return state.snapshot()

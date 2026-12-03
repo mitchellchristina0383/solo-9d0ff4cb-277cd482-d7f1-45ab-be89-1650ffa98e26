@@ -1,0 +1,4 @@
+zh MISS-ish samples: 748
+mixed ORIGIN state tuples observed during piecemeal switches: [('i18n', 10, 2), ('i18n', 30, 1)]
+MIXED WIRE responses (old ZH body + new max-age on MISS): 0
+VERDICT: BUG REPRODUCED (mixed config served/cached)

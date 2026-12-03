@@ -19,6 +19,14 @@ http://gateway:8000 与 http://origin:8001）。
   S4     公版复验在途时换版并发布公版 v2（迟到 200）：4 并发单飞；
           迟到 200 的提交同样被代次拒绝；之后新请求 MISS 拿到 v2
   S5     慢回包延迟旋钮端到端生效
+  C1     两笔换版交错：每笔回执只携带本笔 effective_config；缺省项沿用生效前值；
+          多轮并发后网关/源站终态必为某一笔完整配置（无混合元组）
+  C2     慢下载跨越换版：在途复验拿完整旧配置(304 快照)/在途首拉拿完整新配置(200)；
+          成功回执之后的新下载按最新 mode/版本/max-age 一起缓存
+  C3     源站显式拒绝换版(409 故障注入)：网关不推进 rev、不失效缓存，
+          终端 HIT 与清缓存后的 MISS 都仍取最近一次成功配置；解除后可恢复
+  C4     2.5s 慢下载在途时 switch-mode 毫秒级返回（换版不等慢下载），
+          慢请求随后按原子换版后的完整新配置返回
 
 退出码：全部 PASS -> 0；任一 FAIL -> 1。
 """
@@ -26,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -212,6 +221,69 @@ def start_background_get(lang: str | None):
     return thread, box
 
 
+def gw_switch(payload: dict, timeout: float = 30.0):
+    """POST /api/admin/switch-mode，返回 (status, json)；4xx/5xx 也正常返回。"""
+    return jpost(GW + "/api/admin/switch-mode", payload, timeout=timeout)
+
+
+def gw_switch_state() -> dict:
+    _, data = jget(GW + "/api/admin/switch-state")
+    return data if isinstance(data, dict) else {}
+
+
+def origin_switch_fault(arm: bool):
+    path = "/api/admin/origin/switch-reject/arm" if arm else "/api/admin/origin/switch-reject/release"
+    return jpost(GW + path, {})
+
+
+def concurrent_switch_burst(payloads: list[dict]):
+    """屏障同时发起多笔 switch-mode；返回 [(index, status, rec), ...]（顺序与 payloads 一致）。"""
+    n = len(payloads)
+    barrier = threading.Barrier(n)
+    results: list = [None] * n
+
+    def worker(i: int):
+        try:
+            barrier.wait(timeout=15)
+        except threading.BrokenBarrierError:
+            pass
+        results[i] = gw_switch(payloads[i])
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        futures = [pool.submit(worker, i) for i in range(n)]
+        for fut in futures:
+            fut.result(timeout=60)
+    return [(i, results[i][0], results[i][1]) for i in range(n)]
+
+
+def config_tuple(cfg: dict) -> tuple:
+    """把 effective_config / origin_state 归一为可比较的 (mode, max_age, pub, zh, en)。"""
+    versions = cfg.get("versions", {}) if isinstance(cfg, dict) else {}
+    return (
+        cfg.get("mode"),
+        cfg.get("max_age"),
+        versions.get("public"),
+        versions.get("zh"),
+        versions.get("en"),
+    )
+
+
+def expected_tuple(payload: dict) -> tuple:
+    return (
+        payload.get("mode"),
+        payload.get("max_age"),
+        payload.get("public_version"),
+        payload.get("zh_version"),
+        payload.get("en_version"),
+    )
+
+
+def parse_cc_max_age(resp) -> int | None:
+    cc = hget(resp, "cache-control") or ""
+    m = re.search(r"max-age=(\d+)", cc)
+    return int(m.group(1)) if m else None
+
+
 def body_text(resp) -> str:
     return resp[2].decode("utf-8", "replace")
 
@@ -239,6 +311,9 @@ def scenario_docs():
     required = [
         "/api/templates/inbound-label",
         "/api/admin/switch-mode",
+        "/api/admin/switch-state",
+        "/api/admin/origin/switch-reject/arm",
+        "/api/admin/origin/switch-reject/release",
         "/api/admin/publish",
         "/api/admin/cache",
         "/api/admin/cache/expire",
@@ -636,6 +711,367 @@ def scenario_s5_slow_knob():
           and "ZH-TEMPLATE-v1" in body_text(r2), f"elapsed={elapsed2:.3f}s")
 
 
+# --------------------------------------------------------------------------- #
+# C1 两笔换版交错：回执专属配置 + 缺省合并 + 全局态完整一致
+# --------------------------------------------------------------------------- #
+def scenario_c1_concurrent_switch_receipts():
+    print("\n== C1 并发换版：每笔回执只带本笔配置；未填项沿用生效前值 ==")
+    reset_all()
+
+    A = {"mode": "i18n", "public_version": 11, "zh_version": 21, "en_version": 31, "max_age": 111}
+    B = {"mode": "public", "public_version": 12, "zh_version": 22, "en_version": 32, "max_age": 222}
+
+    for rnd in range(1, 4):
+        results = concurrent_switch_burst([A, B])
+        check(f"C1-{rnd}a", f"第{rnd}轮两笔并发换版均 HTTP 200 且 ok",
+              len(results) == 2 and all(st == 200 and rec.get("ok") is True for _, st, rec in results),
+              f"statuses={[st for _, st, _ in results]}")
+        by_idx = {i: rec for i, st, rec in results}
+        for idx, own, cid in ((0, A, f"C1-{rnd}b"), (1, B, f"C1-{rnd}c")):
+            rec = by_idx.get(idx, {})
+            eff = rec.get("effective_config") or {}
+            want = expected_tuple(own)
+            got = config_tuple(eff)
+            ost = rec.get("origin_state") or {}
+            ost_tup = config_tuple(ost)
+            check(cid, f"第{rnd}轮回执 {('A' if idx == 0 else 'B')} 的 effective_config 精确等于本笔合并配置",
+                  got == want and (rec.get("config") or {}) == eff,
+                  f"got={got} want={want}")
+            check(f"C1-{rnd}d{idx}", f"第{rnd}轮回执 origin_state 与本笔配置一致（不回读他人最终态）",
+                  ost_tup == want, f"origin_state={ost_tup} want={want}")
+
+        # 序列化后全局/网关/源站三者必须是同一笔完整配置（A 或 B），绝不允许混合元组
+        gw_eff = config_tuple(gw_switch_state().get("effective", {}))
+        origin_tup = config_tuple(origin_state())
+        check(f"C1-{rnd}e", f"第{rnd}轮终态：网关生效配置==源站状态，且整体属于 A/B 之一（无混合）",
+              gw_eff == origin_tup and gw_eff in (expected_tuple(A), expected_tuple(B)),
+              f"gw={gw_eff} origin={origin_tup}")
+
+    # 顺序部分字段合并：先落到一个已知完整基线 E0
+    st, e0 = gw_switch({"mode": "i18n", "public_version": 1, "zh_version": 1, "en_version": 1, "max_age": 10})
+    check("C1-8", "基线完整换版 E0 成功", st == 200 and config_tuple(e0.get("effective_config", {}))
+          == ("i18n", 10, 1, 1, 1), f"HTTP {st}")
+
+    st, p1 = gw_switch({"mode": "i18n", "zh_version": 5})  # 只填 mode+zh
+    eff1 = config_tuple(p1.get("effective_config", {}))
+    check("C1-9", "只填 mode+zh_version：max-age 与 public/en 版本沿用 E0",
+          st == 200 and eff1 == ("i18n", 10, 1, 5, 1), f"eff={eff1}")
+
+    st, p2 = gw_switch({"max_age": 42})  # mode 也缺省
+    eff2 = config_tuple(p2.get("effective_config", {}))
+    check("C1-10", "只填 max_age：mode 与三版本全部沿用生效前值（mode 可缺省）",
+          st == 200 and eff2 == ("i18n", 42, 1, 5, 1), f"HTTP {st} eff={eff2}")
+
+    st, p3 = gw_switch({"zh_version": 9, "max_age": 7})
+    eff3 = config_tuple(p3.get("effective_config", {}))
+    check("C1-11", "填 zh+max_age：mode/public/en 沿用 P2",
+          st == 200 and eff3 == ("i18n", 7, 1, 9, 1), f"eff={eff3}")
+
+    st, p4 = gw_switch({"mode": "public"})  # 只切模式
+    eff4 = config_tuple(p4.get("effective_config", {}))
+    check("C1-12", "只填 mode=public：max-age/版本沿用 P3（public 模式下实际选公版变体）",
+          st == 200 and eff4 == ("public", 7, 1, 9, 1), f"eff={eff4}")
+    r_pub = gw_template("zh-CN")  # public 模式：zh 桶也必须返回公版正文
+    check("C1-13", "public 模式下 zh-CN 请求得到公版正文（模式确实一起生效）",
+          r_pub[0] == 200 and "PUBLIC-TEMPLATE-v1" in body_text(r_pub)
+          and "ZH-TEMPLATE" not in body_text(r_pub), f"cache={hget(r_pub, 'x-cache')}")
+
+    st_state = gw_switch_state()
+    check("C1-14", "switch-state 记录了全部成功换版事件与递增 rev",
+          st_state.get("switch_applied", 0) >= 8 and len(st_state.get("history", [])) >= 8
+          and st_state["effective"]["rev"] > 0,
+          f"applied={st_state.get('switch_applied')} history={len(st_state.get('history', []))}")
+
+
+# --------------------------------------------------------------------------- #
+# C2 慢下载跨越换版：在途下载只可能拿到完整旧/新配置；回执后新下载按最新配置
+# --------------------------------------------------------------------------- #
+def scenario_c2_slow_download_across_switch():
+    print("\n== C2 换版跨越在途下载：旧配置 304 快照 / 新配置 200；回执后按最新配置缓存 ==")
+
+    # ---- C2-old：在途 zh 复验(INM zh-1)挂起期间，换版只改 max-age（zh 版本保留）----
+    reset_all()
+    st, g = gw_switch({"mode": "i18n", "zh_version": 1, "en_version": 1,
+                        "public_version": 1, "max_age": 10})
+    check("C2-0", "C2-old 前置：i18n/zh-v1/max10 生效",
+          st == 200 and config_tuple(g.get("effective_config", {})) == ("i18n", 10, 1, 1, 1),
+          f"HTTP {st}")
+    r_prime = gw_template("zh-CN")
+    check("C2-1", "预热 zh ZH-v1 并 MISS 缓存",
+          hget(r_prime, "x-cache") == "MISS" and "ZH-TEMPLATE-v1" in body_text(r_prime)
+          and hget(r_prime, "etag") == '"zh-1"', f"cache={hget(r_prime, 'x-cache')}")
+    st, _ = jpost(GW + "/api/admin/cache/expire", {"key": "zh"})
+    check("C2-2", "zh 条目强制置过期（保留正文/ETag 供复验）", st == 200
+          and gw_entry("zh", ).get("state") == "stale", f"HTTP {st}")
+
+    jpost(GW + "/api/admin/origin/gate/arm")
+    since = seq_base()
+    thread, box = start_background_get("zh-CN")
+    blocked = wait_blocked("zh", since)
+    check("C2-3", "zh 复验请求在源站闸门挂起", blocked is not None,
+          f"pending seq={blocked and blocked.get('seq')}")
+    if blocked:
+        check("C2-4", "在途复验携带发起时 ETag INM=\"zh-1\"", blocked.get("inm") == '"zh-1"',
+              f"inm={blocked.get('inm')}")
+
+    t0 = time.monotonic()
+    st, sw = gw_switch({"mode": "i18n", "max_age": 30})  # 版本全缺省 -> 沿用 1
+    switch_ms = (time.monotonic() - t0) * 1000
+    want_old_switch = ("i18n", 30, 1, 1, 1)
+    check("C2-5", "换版（仅 max-age=30）回执为本笔合并完整配置且迅速返回（不等闸门/下载）",
+          st == 200 and config_tuple(sw.get("effective_config", {})) == want_old_switch
+          and isinstance(sw.get("cache_entries_removed"), int) and sw["cache_entries_removed"] >= 1
+          and switch_ms < 2000, f"eff={config_tuple(sw.get('effective_config', {}))} "
+                                f"removed={sw.get('cache_entries_removed')} switch={switch_ms:.0f}ms")
+    check("C2-6", "网关生效配置与源站终态均为完整新三元组（无混合）",
+          config_tuple(gw_switch_state().get("effective", {})) == want_old_switch
+          and config_tuple(origin_state()) == want_old_switch,
+          f"gw={config_tuple(gw_switch_state().get('effective', {}))} "
+          f"origin={config_tuple(origin_state())}")
+
+    jpost(GW + "/api/admin/origin/gate/release")
+    thread.join(timeout=30)
+    resp = box.get("resp")
+    check("C2-7", "释放后在途复验请求正常返回 200", resp is not None and resp[0] == 200,
+          f"resp={resp and resp[0]}")
+    if resp:
+        txt = body_text(resp)
+        check("C2-8", "★ 在途下载按完整旧配置：304 续用发起时选中的 ZH-v1 正文",
+              "ZH-TEMPLATE-v1" in txt and "ZH-TEMPLATE-v2" not in txt,
+              f"markers v1={'ZH-TEMPLATE-v1' in txt}")
+        check("C2-9", "迟到 304 提交被代次拦截（..._GENERATION_REJECTED/rejected）",
+              hget(resp, "x-cache") == "REVALIDATED_304_GENERATION_REJECTED"
+              and hget(resp, "x-cache-commit") == "rejected",
+              f"X-Cache={hget(resp, 'x-cache')}")
+    time.sleep(0.2)
+    recs = origin_hits(since=since, bucket="zh")
+    check("C2-10", "源站该在途请求终态为 304、INM zh-1（max-age 已为 30 但版本未变）",
+          len(recs) == 1 and recs[0].get("status") == 304 and recs[0].get("inm") == '"zh-1"',
+          f"records={[(r.get('seq'), r.get('status'), r.get('inm')) for r in recs]}")
+    check("C2-11", "迟到答复未把 zh 重新写回缓存", gw_entry("zh") is None,
+          f"keys={[e['key'] for e in gw_cache().get('entries', [])]}")
+
+    r_new = gw_template("zh-CN")
+    ma_new = parse_cc_max_age(r_new)
+    entry_new = gw_entry("zh")
+    check("C2-12", "★ 成功回执之后的新下载 MISS 并按最新生效配置：ZH-v1 + 新 max-age=30 一起缓存",
+          hget(r_new, "x-cache") == "MISS" and "ZH-TEMPLATE-v1" in body_text(r_new)
+          and hget(r_new, "etag") == '"zh-1"' and ma_new is not None and ma_new >= 29
+          and entry_new is not None and entry_new.get("max_age") == 30
+          and entry_new.get("state") == "fresh" and entry_new.get("expires_in_s", 0) > 25,
+          f"cache={hget(r_new, 'x-cache')} cc_maxage={ma_new} entry={entry_new and {k: entry_new.get(k) for k in ('max_age','state','expires_in_s','etag')}}")
+    check("C2-13", "新下载响应带 X-Config-Rev 且等于当前生效 rev",
+          hget(r_new, "x-config-rev") == str(gw_switch_state()["effective"]["rev"]),
+          f"x-config-rev={hget(r_new, 'x-config-rev')}")
+
+    # ---- C2-new：在途 MISS 期间换版发布 zh v2 + max40；释放后拿到完整新配置 ----
+    reset_all()
+    st, g0 = gw_switch({"mode": "i18n", "max_age": 10})
+    check("C2-14", "C2-new 前置：i18n 默认 v1/max10", st == 200
+          and config_tuple(g0.get("effective_config", {})) == ("i18n", 10, 1, 1, 1), f"HTTP {st}")
+
+    jpost(GW + "/api/admin/origin/gate/arm")
+    since2 = seq_base()
+    thread2, box2 = start_background_get("zh-CN")  # 缓存已被 reset 清空 -> 首拉 MISS
+    blocked2 = wait_blocked("zh", since2)
+    check("C2-15", "C2-new：zh 首拉请求在源站挂起且无 INM（缓存未命中）",
+          blocked2 is not None and blocked2.get("inm") == "",
+          f"pending={blocked2 and blocked2.get('seq')} inm={blocked2 and blocked2.get('inm')!r}")
+
+    st, sw2 = gw_switch({"mode": "i18n", "zh_version": 2, "max_age": 40})  # public/en 缺省沿用 1
+    want_new_switch = ("i18n", 40, 1, 2, 1)
+    check("C2-16", "换版发布 zh-v2/max40 的回执为本笔完整配置",
+          st == 200 and config_tuple(sw2.get("effective_config", {})) == want_new_switch,
+          f"eff={config_tuple(sw2.get('effective_config', {}))}")
+
+    jpost(GW + "/api/admin/origin/gate/release")
+    thread2.join(timeout=30)
+    resp2 = box2.get("resp")
+    check("C2-17", "在途首拉释放后拿到完整新配置 ZH-TEMPLATE-v2（200）",
+          resp2 is not None and resp2[0] == 200 and "ZH-TEMPLATE-v2" in body_text(resp2)
+          and hget(resp2, "x-cache") == "MISS_LATE_REJECTED"
+          and hget(resp2, "x-cache-commit") == "rejected",
+          f"status={resp2 and resp2[0]} cache={resp2 and hget(resp2, 'x-cache')}")
+    time.sleep(0.2)
+    recs2 = origin_hits(since=since2, bucket="zh")
+    check("C2-18", "源站在途请求按新状态判定 200 且 version=2",
+          len(recs2) == 1 and recs2[0].get("status") == 200 and recs2[0].get("version") == 2,
+          f"records={[(r.get('seq'), r.get('status'), r.get('version')) for r in recs2]}")
+    check("C2-19", "迟到新正文未入缓存", gw_entry("zh") is None,
+          f"keys={[e['key'] for e in gw_cache().get('entries', [])]}")
+
+    r_after = gw_template("zh-CN")
+    ma_after = parse_cc_max_age(r_after)
+    e_after = gw_entry("zh")
+    check("C2-20", "回执后新 zh 下载 MISS 拿到 ZH-v2/etag zh-2 并按 max-age=40 缓存",
+          hget(r_after, "x-cache") == "MISS" and "ZH-TEMPLATE-v2" in body_text(r_after)
+          and hget(r_after, "etag") == '"zh-2"' and ma_after is not None and ma_after >= 39
+          and e_after is not None and e_after.get("max_age") == 40 and e_after.get("etag") == '"zh-2"',
+          f"cc_maxage={ma_after} entry={e_after and {k: e_after.get(k) for k in ('max_age','etag','state')}}")
+    r_en = gw_template("en-US")
+    check("C2-21", "同一笔换版未填 en 版本 -> 英文桶仍为 EN-v1 且隔离",
+          "EN-TEMPLATE-v1" in body_text(r_en) and "ZH-TEMPLATE" not in body_text(r_en),
+          f"cache={hget(r_en, 'x-cache')} etag={hget(r_en, 'etag')}")
+
+
+# --------------------------------------------------------------------------- #
+# C3 源站明确拒绝换版：网关不推进配置/不失效缓存，终端仍按最近成功配置取模板
+# --------------------------------------------------------------------------- #
+def scenario_c3_origin_rejection_keeps_last_good():
+    print("\n== C3 源站明确拒绝换版：保持最近一次成功配置，终端模板不回退/不串版 ==")
+    reset_all()
+
+    good = {"mode": "i18n", "public_version": 9, "zh_version": 7, "en_version": 8, "max_age": 25}
+    st, g = gw_switch(good)
+    good_tup = expected_tuple(good)
+    rev_g = (g.get("effective_config") or {}).get("rev")
+    check("C3-0", "最近一次成功换版 G：i18n pub9/zh7/en8 max25",
+          st == 200 and g.get("ok") is True and good_tup == ("i18n", 25, 9, 7, 8) and rev_g,
+          f"HTTP {st} eff={config_tuple(g.get('effective_config', {}))} rev={rev_g}")
+
+    r_zh = gw_template("zh-CN")
+    r_en = gw_template("en-US")
+    r_pub = gw_template("fr-FR")  # i18n 下未知语言 -> default 公版兜底
+    check("C3-1", "三桶按 G 预热：ZH-v7 / EN-v8 / PUBLIC-v9 均 MISS",
+          all(r[0] == 200 for r in (r_zh, r_en, r_pub))
+          and "ZH-TEMPLATE-v7" in body_text(r_zh) and hget(r_zh, "etag") == '"zh-7"'
+          and "EN-TEMPLATE-v8" in body_text(r_en) and hget(r_en, "etag") == '"en-8"'
+          and "PUBLIC-TEMPLATE-v9" in body_text(r_pub) and hget(r_pub, "etag") == '"pub-9"',
+          f"zh={hget(r_zh,'etag')} en={hget(r_en,'etag')} pub={hget(r_pub,'etag')}")
+    check("C3-2", "三桶缓存条目均存在且 ETag 为 G 的版本",
+          gw_entry("zh") and gw_entry("zh").get("etag") == '"zh-7"'
+          and gw_entry("en") and gw_entry("en").get("etag") == '"en-8"'
+          and gw_entry("default") and gw_entry("default").get("etag") == '"pub-9"',
+          f"keys={[e['key'] for e in gw_cache().get('entries', [])]}")
+
+    st, arm = origin_switch_fault(True)
+    check("C3-3", "武装源站换版拒绝开关成功",
+          st == 200 and (arm.get("origin_state") or {}).get("switch_reject_armed") is True,
+          f"HTTP {st}")
+
+    bad = {"mode": "public", "public_version": 1, "zh_version": 1, "en_version": 1, "max_age": 1}
+    st, rej = gw_switch(bad)
+    check("C3-4", "被源站拒绝的换版返回 HTTP 409 且 ok=false/rejected=true",
+          st == 409 and rej.get("ok") is False and rej.get("rejected") is True
+          and rej.get("error") == "origin_switch_rejected" and rej.get("origin_status") == 409,
+          f"HTTP {st} body_keys={list(rej.keys())[:8]}")
+    check("C3-5", "拒绝回执中的 attempted_config 是该笔合并配置，effective_config 仍是 G",
+          config_tuple(rej.get("attempted_config", {})) == expected_tuple(bad)
+          and config_tuple(rej.get("effective_config", {})) == good_tup
+          and (rej.get("effective_config") or {}).get("rev") == rev_g,
+          f"attempted={config_tuple(rej.get('attempted_config', {}))} "
+          f"effective={config_tuple(rej.get('effective_config', {}))}")
+
+    st_state = gw_switch_state()
+    check("C3-6", "网关生效配置/rev 未推进，拒绝计数 +1，历史末条为 rejected",
+          config_tuple(st_state.get("effective", {})) == good_tup
+          and st_state.get("effective", {}).get("rev") == rev_g
+          and st_state.get("switch_rejected", 0) >= 1
+          and st_state.get("history", [{}])[-1].get("result") == "rejected",
+          f"eff={config_tuple(st_state.get('effective', {}))} rejected={st_state.get('switch_rejected')}")
+    ost = origin_state()
+    check("C3-7", "★ 源站状态也仍是 G（原子拒绝保证未改动任何字段），拒绝计数 +1",
+          config_tuple(ost) == good_tup and ost.get("switch_reject_armed") is True
+          and ost.get("switch_rejections", 0) >= 1,
+          f"origin={config_tuple(ost)} rejections={ost.get('switch_rejections')}")
+    check("C3-8", "★ 失败换版没有失效网关缓存：三桶条目与 ETag 原样保留",
+          gw_entry("zh") and gw_entry("zh").get("etag") == '"zh-7"'
+          and gw_entry("en") and gw_entry("en").get("etag") == '"en-8"'
+          and gw_entry("default") and gw_entry("default").get("etag") == '"pub-9"',
+          f"keys={[e['key'] for e in gw_cache().get('entries', [])]}")
+
+    # 终端直接命中旧缓存：应全部 HIT 且正文/ETag/max-age 仍是 G
+    h_zh = gw_template("zh-CN")
+    h_en = gw_template("en-US")
+    h_pub = gw_template(None)
+    check("C3-9", "拒绝期间终端命中缓存仍取 G：zh ZH-v7 / en EN-v8 / pub PUBLIC-v9（均 HIT）",
+          h_zh[0] == 200 and hget(h_zh, "x-cache") == "HIT" and "ZH-TEMPLATE-v7" in body_text(h_zh)
+          and h_en[0] == 200 and hget(h_en, "x-cache") == "HIT" and "EN-TEMPLATE-v8" in body_text(h_en)
+          and h_pub[0] == 200 and hget(h_pub, "x-cache") == "HIT" and "PUBLIC-TEMPLATE-v9" in body_text(h_pub),
+          f"caches={[hget(x,'x-cache') for x in (h_zh,h_en,h_pub)]}")
+    check("C3-10", "HIT 响应的 Cache-Control 仍按 G 的 max-age=25 剩余 TTL（>=18s）",
+          all((parse_cc_max_age(x) or 0) >= 18 for x in (h_zh, h_en, h_pub)),
+          f"maxages={[parse_cc_max_age(x) for x in (h_zh,h_en,h_pub)]}")
+
+    # 清空网关缓存模拟终端/网关缓存未命中：回源仍必须拿到最近一次成功配置 G
+    jpost(GW + "/api/admin/cache/clear", {"reason": "c3-miss-proof"})
+    m_zh = gw_template("zh-CN")
+    m_en = gw_template("en-US")
+    m_pub = gw_template(None)
+    check("C3-11", "★ 清空缓存后的未命中请求回源仍得到 G（ZH-v7/EN-v8/PUB-v9），证明源站拒绝未落盘",
+          hget(m_zh, "x-cache") == "MISS" and "ZH-TEMPLATE-v7" in body_text(m_zh) and hget(m_zh, "etag") == '"zh-7"'
+          and hget(m_en, "x-cache") == "MISS" and "EN-TEMPLATE-v8" in body_text(m_en) and hget(m_en, "etag") == '"en-8"'
+          and hget(m_pub, "x-cache") == "MISS" and "PUBLIC-TEMPLATE-v9" in body_text(m_pub) and hget(m_pub, "etag") == '"pub-9"',
+          f"zh={hget(m_zh,'etag')} en={hget(m_en,'etag')} pub={hget(m_pub,'etag')}")
+    check("C3-12", "未命中回填的缓存按 G 的 max-age=25（zh 条目 max_age==25）",
+          gw_entry("zh") is not None and gw_entry("zh").get("max_age") == 25,
+          f"zh entry={gw_entry('zh') and {k: gw_entry('zh').get(k) for k in ('max_age','etag','state')}}")
+
+    st, rel = origin_switch_fault(False)
+    check("C3-13", "解除换版拒绝开关成功", st == 200
+          and (rel.get("origin_state") or {}).get("switch_reject_armed") is False, f"HTTP {st}")
+
+    # 恢复后一笔只改模式的换版：版本/max-age 沿用 G
+    st, ok2 = gw_switch({"mode": "public"})
+    recover_tup = ("public", 25, 9, 7, 8)
+    check("C3-14", "故障解除后换版成功；只填 mode=public 时其余项沿用 G",
+          st == 200 and ok2.get("ok") is True and config_tuple(ok2.get("effective_config", {})) == recover_tup,
+          f"HTTP {st} eff={config_tuple(ok2.get('effective_config', {}))}")
+    r_rec = gw_template("zh-CN")
+    check("C3-15", "恢复换版后 zh-CN 在 public 模式下取公版 PUBLIC-v9（merge 保留 public_version=9）",
+          "PUBLIC-TEMPLATE-v9" in body_text(r_rec) and "ZH-TEMPLATE" not in body_text(r_rec)
+          and hget(r_rec, "etag") == '"pub-9"',
+          f"cache={hget(r_rec, 'x-cache')} etag={hget(r_rec, 'etag')}")
+
+
+# --------------------------------------------------------------------------- #
+# C4 换版不等待慢下载：3s 慢请求在途时换版接口应毫秒级返回
+# --------------------------------------------------------------------------- #
+def scenario_c4_switch_not_blocked_by_slow_download():
+    print("\n== C4 慢下载在途：换版接口不等待，慢请求随后按完整新配置返回 ==")
+    reset_all()
+    st, g = gw_switch({"mode": "i18n"})  # 合并为 i18n / max10 / v1
+    check("C4-0", "C4 前置：i18n 默认配置", st == 200
+          and config_tuple(g.get("effective_config", {})) == ("i18n", 10, 1, 1, 1), f"HTTP {st}")
+
+    st, _ = jpost(GW + "/api/admin/origin/slow", {"delay_ms": 2500})
+    check("C4-1", "设置源站固定慢延迟 2500ms", st == 200 and origin_state().get("slow_delay_ms") == 2500,
+          f"HTTP {st}")
+
+    since = seq_base()
+    thread, box = start_background_get("zh-CN")  # 缓存空 -> MISS，源站睡 2.5s 后才协商
+    blocked = wait_blocked("zh", since, timeout=12)
+    check("C4-2", "慢下载请求已到达源站并处于 pending（在慢延迟睡眠中）", blocked is not None,
+          f"pending seq={blocked and blocked.get('seq')}")
+
+    t0 = time.monotonic()
+    st, sw = gw_switch({"mode": "i18n", "zh_version": 2, "max_age": 40})
+    switch_elapsed = time.monotonic() - t0
+    want = ("i18n", 40, 1, 2, 1)
+    check("C4-3", "★ 慢下载在途时换版立即成功返回（<1.5s，不等 2.5s 下载）",
+          st == 200 and sw.get("ok") is True and config_tuple(sw.get("effective_config", {})) == want
+          and switch_elapsed < 1.5,
+          f"HTTP {st} switch_elapsed={switch_elapsed:.3f}s eff={config_tuple(sw.get('effective_config', {}))}")
+
+    thread.join(timeout=30)
+    resp = box.get("resp")
+    check("C4-4", "慢下载最终正常完成（200），且状态读取发生在原子换版之后 -> 完整新配置 ZH-v2",
+          resp is not None and resp[0] == 200 and "ZH-TEMPLATE-v2" in body_text(resp)
+          and hget(resp, "x-cache") == "MISS_LATE_REJECTED",
+          f"status={resp and resp[0]} body_v2={resp and 'ZH-TEMPLATE-v2' in body_text(resp)} "
+          f"cache={resp and hget(resp, 'x-cache')}")
+
+    jpost(GW + "/api/admin/origin/slow", {"delay_ms": 0})
+    r_after = gw_template("zh-CN")
+    ma = parse_cc_max_age(r_after)
+    check("C4-5", "慢下载结束后发起的新下载按最新生效配置：ZH-v2 + max-age=40",
+          hget(r_after, "x-cache") == "MISS" and "ZH-TEMPLATE-v2" in body_text(r_after)
+          and hget(r_after, "etag") == '"zh-2"' and ma is not None and ma >= 39,
+          f"cache={hget(r_after, 'x-cache')} etag={hget(r_after, 'etag')} cc_maxage={ma}")
+    check("C4-6", "慢延迟已关闭，后续请求快速返回",
+          origin_state().get("slow_delay_ms") == 0, f"slow={origin_state().get('slow_delay_ms')}")
+
+
 def main() -> int:
     print("=" * 78)
     print("标签模板网关 · 换版并发复验自测")
@@ -660,6 +1096,10 @@ def main() -> int:
         scenario_s3_late_304_public_no_repopulate,
         scenario_s4_late_200_concurrent_switch,
         scenario_s5_slow_knob,
+        scenario_c1_concurrent_switch_receipts,
+        scenario_c2_slow_download_across_switch,
+        scenario_c3_origin_rejection_keeps_last_good,
+        scenario_c4_switch_not_blocked_by_slow_download,
     ):
         try:
             scenario()

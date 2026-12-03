@@ -4,16 +4,19 @@
     GET /api/templates/inbound-label  （按 Accept-Language 取模板，内部带缓存/复验/单飞）
 
 面向演练与自测的运维接口（在 Swagger /docs 中按标签分组，可直接 Try it out）：
-    POST /api/admin/switch-mode            换版：公版 <-> 中英文分版（并做缓存代次失效）
+    POST /api/admin/switch-mode            换版：模式+版本+max-age 合并为一笔原子配置（串行化、回执专属快照、拒绝不推进）
+    GET  /api/admin/switch-state           网关当前生效配置(rev)与逐笔换版历史
+    POST /api/admin/origin/switch-reject/arm|release  源站换版显式拒绝故障注入
     POST /api/admin/publish                发布某语言新版本（ETag 变化，温和过期对应分桶）
     GET  /api/admin/cache                  查看缓存条目/状态/代次/计数
     POST /api/admin/cache/expire|clear     手动置过期 / 清空
     POST /api/admin/origin/slow|config     模拟源站慢回包 / 调整 max-age
     POST /api/admin/origin/gate/arm|release  确定性并发闸门
     GET  /api/admin/origin/status|requests  源站状态与请求日志
-    POST /api/admin/reset                  一键重置源站+网关缓存
+    POST /api/admin/reset                  一键重置源站+网关缓存+生效配置
 
-缓存正确性见 app/cache.py 模块说明；并发自测见 tests/concurrency_check.py。
+换版原子性与回执隔离见 app/switch_state.py；缓存正确性见 app/cache.py；
+并发自测见 tests/concurrency_check.py（含 C1–C4 换版交错/慢下载/拒绝场景）。
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ from . import config
 from .cache import CacheStore
 from .lang import normalize_language
 from .origin_client import OriginClient, OriginUpstreamError
+from .switch_state import SwitchManager, initial_config
 
 _CONSOLE_HTML = Path(__file__).with_name("console.html").read_text(encoding="utf-8")
 
@@ -38,7 +42,16 @@ _CONSOLE_HTML = Path(__file__).with_name("console.html").read_text(encoding="utf
 async def lifespan(app: FastAPI):
     app.state.origin = OriginClient(config.ORIGIN_BASE_URL, config.ORIGIN_READ_TIMEOUT_S)
     app.state.cache = CacheStore(config.GATEWAY_DEFAULT_MAX_AGE)
+    # 换版生效配置管理器：初始值与源站初始态一致；启动后尽力用源站 /admin/state 对齐。
+    app.state.switch_manager = SwitchManager(initial_config(config.GATEWAY_DEFAULT_MAX_AGE))
     await app.state.origin.startup()
+    try:
+        status, origin_state = await app.state.origin.admin_get("/admin/state")
+        if status == 200 and isinstance(origin_state, dict):
+            app.state.switch_manager.adopt_origin_state(origin_state, source="startup-sync")
+    except OriginUpstreamError:
+        # 源站暂不可达时保留引导默认值；后续换版/重置会重新对齐。
+        pass
     yield
     await app.state.origin.shutdown()
 
@@ -53,9 +66,13 @@ app = FastAPI(
         "- 遵守源站 `Vary: Accept-Language` 与 `Cache-Control: max-age`，过期用 `ETag` 做条件复验；\n"
         "- 同一语言桶的并发复验单飞，源站只收到一次请求；\n"
         "- 304 只续用发起复验时选中的正文；换版后的迟到答复因缓存代次失效被拒绝回写；\n"
-        "- 语言桶 `zh / en / default` 相互隔离，公版不会被迟到复验重新灌入。\n\n"
+        "- 语言桶 `zh / en / default` 相互隔离，公版不会被迟到复验重新灌入；\n"
+        "- **`/api/admin/switch-mode` 把模式、模板版本、max-age 合并成一笔原子配置**："
+        "未填项沿用生效前值，并发换版串行化、每笔回执只携带本笔生效快照；"
+        "源站明确拒绝时生效配置与缓存保持上一成功态，换版不等待慢下载。\n\n"
         "在本页（/docs）可直接：**取模板**（模板接口的 Accept-Language 头参数）、"
-        "**换版**（switch-mode / publish）、**模拟源站慢回包**（slow / gate）。"
+        "**换版**（switch-mode / publish，含 max-age 与版本号）、"
+        "**模拟源站慢回包/换版拒绝**（slow / gate / switch-reject）。"
     ),
     lifespan=lifespan,
     openapi_tags=[
@@ -78,13 +95,15 @@ async def origin_upstream_handler(request: Request, exc: OriginUpstreamError) ->
 # 请求模型
 # --------------------------------------------------------------------------- #
 class SwitchModeRequest(BaseModel):
-    mode: Literal["public", "i18n"] = Field(
-        ..., description="public=源站只提供公版；i18n=按 Accept-Language 区分 zh/en（公版仍作兜底）"
+    mode: Literal["public", "i18n"] | None = Field(
+        default=None,
+        description="public=源站只提供公版；i18n=按 Accept-Language 区分 zh/en（公版仍作兜底）。"
+        "留空则沿用当前生效模式。模式/版本/max-age 合并后作为一笔原子换版一起生效。",
     )
-    public_version: int | None = Field(default=None, ge=1, le=9999, description="可选：同时把公版发布到指定版本")
-    zh_version: int | None = Field(default=None, ge=1, le=9999, description="可选：同时发布中文版本号")
-    en_version: int | None = Field(default=None, ge=1, le=9999, description="可选：同时发布英文版本号")
-    max_age: int | None = Field(default=None, ge=0, le=86400, description="可选：调整源站 max-age 秒数")
+    public_version: int | None = Field(default=None, ge=1, le=9999, description="可选：同时把公版发布到指定版本；留空沿用当前版本")
+    zh_version: int | None = Field(default=None, ge=1, le=9999, description="可选：同时发布中文版本号；留空沿用当前版本")
+    en_version: int | None = Field(default=None, ge=1, le=9999, description="可选：同时发布英文版本号；留空沿用当前版本")
+    max_age: int | None = Field(default=None, ge=0, le=86400, description="可选：模板 Cache-Control max-age 秒数；留空沿用当前值")
 
 
 class PublishRequest(BaseModel):
@@ -167,6 +186,7 @@ async def get_inbound_label(
 ) -> Response:
     cache: CacheStore = request.app.state.cache
     origin: OriginClient = request.app.state.origin
+    manager: SwitchManager = request.app.state.switch_manager
     key = normalize_language(accept_language)
 
     async def fetch_origin(lang_header: str | None, if_none_match: str | None):
@@ -181,6 +201,8 @@ async def get_inbound_label(
         "X-Cache-Commit": result.commit,
         "X-Cache-Key": result.key,
         "X-Cache-Generation": str(result.generation),
+        # 响应构造瞬间网关认定的最新换版配置代次（换版成功后所有旧条目已被代次失效摘除）
+        "X-Config-Rev": str(manager.current.rev),
         "Vary": "Accept-Language",
         "Cache-Control": f"public, max-age={fresh_ttl}",
     }
@@ -194,54 +216,66 @@ async def get_inbound_label(
 # --------------------------------------------------------------------------- #
 # 换版
 # --------------------------------------------------------------------------- #
-@app.post("/api/admin/switch-mode", tags=["换版"], summary="换版：公版 ⇄ 中英文分版（同时令网关缓存代次失效）")
+@app.post(
+    "/api/admin/switch-mode",
+    tags=["换版"],
+    summary="换版：模式/模板版本/max-age 合并后原子生效；回执返回本笔生效配置；源站拒绝则保持上一成功配置",
+)
 async def switch_mode(body: SwitchModeRequest, request: Request) -> dict[str, Any]:
     origin: OriginClient = request.app.state.origin
     cache: CacheStore = request.app.state.cache
+    manager: SwitchManager = request.app.state.switch_manager
 
-    status, origin_state = await origin.admin_post("/admin/mode", {"mode": body.mode})
-    if status >= 400:
-        raise OriginUpstreamError(f"源站模式切换返回 {status}: {origin_state}")
+    # 所有换版在 SwitchManager 的同一把锁内串行：
+    #   合并缺省项（沿用生效前值）→ 源站原子 /admin/switch 一起生效
+    #   → 成功才提交 effective_config 并失效缓存代次；拒绝则两者都不动。
+    result = await manager.apply_switch(
+        mode=body.mode,
+        max_age=body.max_age,
+        public_version=body.public_version,
+        zh_version=body.zh_version,
+        en_version=body.en_version,
+        origin=origin,
+        cache=cache,
+        reason_tag="switch-mode",
+    )
+    if not result.get("ok"):
+        # 源站明确拒绝：返回 409 与“最近一次成功配置”，便于调用方/终端侧核对。
+        # （端点声明 -> dict；FastAPI 对直接返回的 Response 实例原样透传。）
+        return JSONResponse(status_code=409, content=result)
+    return result
 
-    if body.max_age is not None:
-        await origin.admin_post("/admin/config", {"max_age": body.max_age})
 
-    for variant, version in (
-        ("public", body.public_version),
-        ("zh", body.zh_version),
-        ("en", body.en_version),
-    ):
-        if version is not None:
-            st, pub = await origin.admin_post("/admin/publish", {"variant": variant, "version": version})
-            if st >= 400:
-                raise OriginUpstreamError(f"源站发布 {variant} v{version} 失败: {pub}")
+@app.get("/api/admin/switch-state", tags=["换版"], summary="查看网关当前生效换版配置（模式/版本/max-age/rev）与逐笔换版历史")
+async def switch_state(request: Request) -> dict[str, Any]:
+    return request.app.state.switch_manager.snapshot()
 
-    # 重新读取源站最终状态，保证返回体反映“切换+发版+配置”完成后的真实状态
-    final_status, final_state = await origin.admin_get("/admin/state")
-    effective_origin_state = final_state if final_status == 200 else origin_state
 
-    # 关键：源站换版完成后，让网关所有在途/已缓存条目代次 +1 并摘除，
-    # 使换版前发起的迟到复验答复无法回写（尤其不能让公版重新入缓存）。
-    removed = cache.invalidate_all(reason=f"switch-mode:{body.mode}")
-    return {
-        "ok": True,
-        "action": "switch-mode",
-        "mode": body.mode,
-        "cache_entries_removed": removed,
-        "origin_state": effective_origin_state,
-        "cache": cache.snapshot(),
-    }
+@app.post("/api/admin/origin/switch-reject/arm", tags=["源站模拟"], summary="武装源站换版拒绝开关：下一笔 /admin/switch 被源站 409 拒绝且不改状态")
+async def switch_reject_arm(request: Request) -> dict[str, Any]:
+    status, data = await request.app.state.origin.admin_post("/admin/switch/reject-arm")
+    return {"ok": status < 400, "origin_status": status, "origin_state": data}
+
+
+@app.post("/api/admin/origin/switch-reject/release", tags=["源站模拟"], summary="解除源站换版拒绝开关")
+async def switch_reject_release(request: Request) -> dict[str, Any]:
+    status, data = await request.app.state.origin.admin_post("/admin/switch/reject-release")
+    return {"ok": status < 400, "origin_status": status, "origin_state": data}
 
 
 @app.post("/api/admin/publish", tags=["换版"], summary="发布单个语言变体新版本（ETag 更新，对应缓存桶温和置过期）")
 async def publish(body: PublishRequest, request: Request) -> dict[str, Any]:
     origin: OriginClient = request.app.state.origin
     cache: CacheStore = request.app.state.cache
+    manager: SwitchManager = request.app.state.switch_manager
     status, origin_state = await origin.admin_post(
         "/admin/publish", {"variant": body.variant, "version": body.version}
     )
     if status >= 400:
         raise OriginUpstreamError(f"源站发布失败: {origin_state}")
+    # 发布也会改变换版三元组中的模板版本：对齐生效配置，后续 switch 缺省该版本时不会回退。
+    if isinstance(origin_state, dict):
+        manager.adopt_origin_state(origin_state, source=f"publish:{body.variant}")
     key = {"public": "default", "zh": "zh", "en": "en"}[body.variant]
     expired = cache.expire(key)
     return {
@@ -251,6 +285,7 @@ async def publish(body: PublishRequest, request: Request) -> dict[str, Any]:
         "cache_key": key,
         "cache_entry_was_present": expired,
         "origin_state": origin_state,
+        "effective_config": manager.current.to_dict(),
         "cache": cache.snapshot(),
     }
 
@@ -301,6 +336,10 @@ async def origin_slow(body: SlowRequest, request: Request) -> dict[str, Any]:
 async def origin_config(body: ConfigRequest, request: Request) -> dict[str, Any]:
     payload = {k: v for k, v in body.model_dump().items() if v is not None}
     status, data = await request.app.state.origin.admin_post("/admin/config", payload)
+    # max-age 属于换版三元组：直接经此旋钮修改后，同步网关的生效配置，
+    # 保证后续 switch-mode 未填 max-age 时沿用的是“生效前的真实值”。
+    if status < 400 and isinstance(data, dict) and data.get("max_age") is not None:
+        request.app.state.switch_manager.adopt_max_age(int(data["max_age"]))
     return {"ok": status < 400, "origin_status": status, "origin_state": data}
 
 
@@ -334,10 +373,21 @@ async def origin_requests_clear(request: Request) -> dict[str, Any]:
     return {"ok": status < 400, "origin_status": status, "origin_state": data}
 
 
-@app.post("/api/admin/reset", tags=["系统"], summary="一键重置：源站回到公版 v1 初始态、闸门放行、延迟清零，并清空网关缓存")
+@app.post("/api/admin/reset", tags=["系统"], summary="一键重置：源站回到公版 v1 初始态、闸门放行、延迟清零、解除换版拒绝，并清空网关缓存与生效配置")
 async def reset_all(request: Request) -> dict[str, Any]:
     origin: OriginClient = request.app.state.origin
     cache: CacheStore = request.app.state.cache
-    status, origin_state = await origin.admin_post("/admin/reset")
-    removed = cache.clear("reset")
-    return {"ok": status < 400, "cache_entries_removed": removed, "origin_state": origin_state, "cache": cache.snapshot()}
+    manager: SwitchManager = request.app.state.switch_manager
+    # 与换版共用同一把串行锁，避免 reset 与并发 switch 互相穿插。
+    async with manager.lock:
+        status, origin_state = await origin.admin_post("/admin/reset")
+        if status == 200 and isinstance(origin_state, dict):
+            manager.adopt_origin_state(origin_state, source="reset")
+        removed = cache.clear("reset")
+        return {
+            "ok": status < 400,
+            "cache_entries_removed": removed,
+            "origin_state": origin_state,
+            "effective_config": manager.current.to_dict(),
+            "cache": cache.snapshot(),
+        }

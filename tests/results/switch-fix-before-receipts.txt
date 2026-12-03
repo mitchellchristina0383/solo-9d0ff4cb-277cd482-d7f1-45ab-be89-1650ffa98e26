@@ -1,0 +1,26 @@
+ROUND 1: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 32}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 2: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 3: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 4: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 5: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 6: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 7: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 8: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 9: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 10: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 11: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+ROUND 12: RECEIPT MISMATCH
+   tag=B http=200 receipt_origin_state={'mode': 'i18n', 'max_age': 111, 'versions': {'public': 11, 'zh': 21, 'en': 31}} want={'mode': 'public', 'max_age': 222, 'versions': {'public': 12, 'zh': 22, 'en': 32}} top_level_mode=public
+
+==> 12/12 rounds produced cross-contaminated receipts on BASELINE

@@ -1,0 +1,14 @@
+ROUND 1: both receipts own-config OK
+ROUND 2: both receipts own-config OK
+ROUND 3: both receipts own-config OK
+ROUND 4: both receipts own-config OK
+ROUND 5: both receipts own-config OK
+ROUND 6: both receipts own-config OK
+ROUND 7: both receipts own-config OK
+ROUND 8: both receipts own-config OK
+ROUND 9: both receipts own-config OK
+ROUND 10: both receipts own-config OK
+ROUND 11: both receipts own-config OK
+ROUND 12: both receipts own-config OK
+
+==> 0/12 rounds produced cross-contaminated receipts on BASELINE

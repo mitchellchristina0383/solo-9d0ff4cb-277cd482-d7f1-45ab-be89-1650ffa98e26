@@ -81,22 +81,28 @@
 
   <!-- 换版 -->
   <section class="card">
-    <h2>② 换版（公版 → 中英文分版）</h2>
-    <p class="desc">切换源站模式并令网关缓存代次失效：换版前在途的迟到复验答复不会回写缓存。</p>
+    <h2>② 换版（模式 / 版本 / max-age 原子生效）</h2>
+    <p class="desc">每笔换版的模式、三个模板版本与 max-age 合并为一笔原子配置；留空项沿用当前生效值。并发换版串行化，回执 <code>effective_config</code> 即本笔生效快照；源站拒绝时保持上一成功配置。</p>
     <div class="row">
       <button id="btnModePublic">切换为「公版」模式</button>
       <button class="primary" id="btnModeI18n">切换为「中英文分版」</button>
     </div>
-    <label>可选：换版同时发布版本号（留空则不改版本）</label>
+    <label>可选：换版同时发布版本号 / max-age（留空则沿用当前值）</label>
     <div class="row">
       <input id="verPub" placeholder="公版版本, 如 2" inputmode="numeric">
       <input id="verZh" placeholder="中文版本, 如 2" inputmode="numeric">
       <input id="verEn" placeholder="英文版本, 如 2" inputmode="numeric">
+      <input id="maxAge" placeholder="max-age 秒, 如 30" inputmode="numeric">
     </div>
     <div class="row" style="margin-top:10px">
-      <button class="ok" id="btnSwitchVer">换版并发布指定版本</button>
+      <button class="ok" id="btnSwitchVer">换版并发布指定配置</button>
       <button id="btnPublishZh">仅发布中文 +1</button>
     </div>
+    <div class="row" style="margin-top:10px">
+      <button class="danger" id="btnRejectArm">⛔ 武装源站换版拒绝（下一笔 409）</button>
+      <button class="ok" id="btnRejectRelease">解除拒绝开关</button>
+    </div>
+    <div class="meta" id="switchState"></div>
     <pre id="switchOut">尚未执行换版。</pre>
   </section>
 
@@ -208,22 +214,45 @@ $('btnGet5').onclick = () => doGet(5);
 async function doSwitch(payload, label) {
   $('switchOut').textContent = '执行中…';
   const { status, data } = await api('POST', '/api/admin/switch-mode', payload);
-  $('switchOut').textContent = `[${label}] HTTP ${status}\n` + JSON.stringify(data, null, 2);
-  refreshCache(); refreshOrigin();
+  const flag = status === 200 && data.ok ? '✅ 成功' : '⚠️ 被拒绝/失败';
+  $('switchOut').textContent = `[${label}] HTTP ${status} ${flag}\n` + JSON.stringify(data, null, 2);
+  refreshCache(); refreshOrigin(); refreshSwitchState();
 }
 $('btnModePublic').onclick = () => doSwitch({ mode: 'public' }, '公版模式');
 $('btnModeI18n').onclick = () => doSwitch({ mode: 'i18n' }, '中英文分版');
 $('btnSwitchVer').onclick = () => {
   const p = { mode: 'i18n' };
   const pv = parseInt($('verPub').value, 10), zv = parseInt($('verZh').value, 10), ev = parseInt($('verEn').value, 10);
+  const ma = parseInt($('maxAge').value, 10);
   if (pv) p.public_version = pv; if (zv) p.zh_version = zv; if (ev) p.en_version = ev;
-  doSwitch(p, '换版并发布版本');
+  if (Number.isFinite(ma) && ma >= 0) p.max_age = ma;
+  doSwitch(p, '换版并发布版本/max-age');
 };
 $('btnPublishZh').onclick = async () => {
   const { status, data } = await api('POST', '/api/admin/publish', { variant: 'zh' });
   $('switchOut').textContent = `[发布中文 +1] HTTP ${status}\n` + JSON.stringify(data, null, 2);
-  refreshCache(); refreshOrigin();
+  refreshCache(); refreshOrigin(); refreshSwitchState();
 };
+$('btnRejectArm').onclick = async () => {
+  const { status, data } = await api('POST', '/api/admin/origin/switch-reject/arm', {});
+  $('switchOut').textContent = `[武装源站换版拒绝] HTTP ${status}\n` + JSON.stringify(data, null, 2)
+    + '\n现在再点任意换版按钮，源站将返回 409 且配置不变。';
+  refreshOrigin(); refreshSwitchState();
+};
+$('btnRejectRelease').onclick = async () => {
+  const { status, data } = await api('POST', '/api/admin/origin/switch-reject/release', {});
+  $('switchOut').textContent = `[解除换版拒绝] HTTP ${status}\n` + JSON.stringify(data, null, 2);
+  refreshOrigin(); refreshSwitchState();
+};
+
+async function refreshSwitchState() {
+  const { status, data } = await api('GET', '/api/admin/switch-state');
+  if (status !== 200 || !data || !data.effective) { $('switchState').textContent = '生效配置加载失败'; return; }
+  const e = data.effective;
+  $('switchState').textContent =
+    `当前生效 rev=${e.rev}  mode=${e.mode}  max_age=${e.max_age}s  versions=${JSON.stringify(e.versions)}  ` +
+    `(attempts=${data.switch_attempts} applied=${data.switch_applied} rejected=${data.switch_rejected})`;
+}
 
 $('btnSlowSet').onclick = async () => {
   const delay_ms = Math.max(0, Math.min(60000, parseInt($('slowMs').value, 10) || 0));
@@ -283,13 +312,13 @@ $('btnOriginClear').onclick = async () => { await api('POST', '/api/admin/origin
 $('btnReset').onclick = async () => {
   if (!confirm('确认重置源站到公版 v1 初始态并清空网关缓存？')) return;
   await api('POST', '/api/admin/reset');
-  await Promise.all([refreshCache(), refreshOrigin(), refreshHealth()]);
+  await Promise.all([refreshCache(), refreshOrigin(), refreshHealth(), refreshSwitchState()]);
   $('switchOut').textContent = '已一键重置。';
 };
 
-async function tick() { await refreshHealth(); refreshCache(); refreshOrigin(); }
+async function tick() { await refreshHealth(); refreshCache(); refreshOrigin(); refreshSwitchState(); }
 tick();
-setInterval(() => { if ($('autoRefresh').checked) { refreshCache(); refreshOrigin(); } }, 5000);
+setInterval(() => { if ($('autoRefresh').checked) { refreshCache(); refreshOrigin(); refreshSwitchState(); } }, 5000);
 </script>
 </body>
 </html>
